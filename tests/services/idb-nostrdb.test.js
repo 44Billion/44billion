@@ -4749,6 +4749,124 @@ describe('nostrdb', () => {
     assert.equal(await db.deleteDb(), true)
     assert.equal(await getNostrDb(owner).count({ kinds: [1] }), 0)
   })
+
+  it('short-circuits duplicate kind-1006 personal copies before decrypt and obfuscation', async () => {
+    const owner = hexId(91001)
+    const plaintexts = new Map()
+    let decryptCalls = 0
+    let obfuscateCalls = 0
+    let signCalls = 0
+    const db = getNostrDb(owner, {
+      personalCopyDecrypt: async wrapper => {
+        decryptCalls++
+        return plaintexts.get(wrapper.content) ?? '{}'
+      },
+      personalCopyObfuscate: async (value, kind, scope) => {
+        obfuscateCalls++
+        return personalCopyObfuscate(value, kind, scope)
+      }
+    })
+    const inner = personalCopyRumor({ kind: 9, content: 'hello self' })
+    const wrapper = await personalCopyWrapper({
+      id: hexId(91002),
+      owner,
+      inner,
+      context: 'dm:self',
+      content: 'cipher-dup-fast-path'
+    })
+    rememberPersonalCopy(plaintexts, wrapper, inner)
+
+    assertAddOk(await db.add(wrapper, {
+      signEvent: async evt => { signCalls++; return evt }
+    }), { code: 'stored', stored: true })
+    assert.ok(decryptCalls > 0)
+    assert.ok(obfuscateCalls > 0)
+
+    const decryptBefore = decryptCalls
+    const obfuscateBefore = obfuscateCalls
+    const signBefore = signCalls
+    const timings = []
+    const previousDev = globalThis.IS_DEVELOPMENT
+    globalThis.IS_DEVELOPMENT = true
+    try {
+      assertAddOk(await db.add(wrapper, {
+        mergeSource: 'sync',
+        onTiming: entry => timings.push(entry),
+        signEvent: async evt => { signCalls++; return evt }
+      }), { code: 'duplicate', stored: false, published: false })
+    } finally {
+      if (previousDev === undefined) delete globalThis.IS_DEVELOPMENT
+      else globalThis.IS_DEVELOPMENT = previousDev
+    }
+    assert.equal(decryptCalls, decryptBefore)
+    assert.equal(obfuscateCalls, obfuscateBefore)
+    assert.equal(signCalls, signBefore)
+    assert.equal(timings.some(entry => entry.stage === 'duplicate-read'), true)
+  })
+
+  it('does not short-circuit duplicate kind-1006 personal copies when a new appId claims them', async () => {
+    const owner = hexId(91003)
+    const plaintexts = new Map()
+    let decryptCalls = 0
+    const db = getNostrDb(owner, {
+      personalCopyDecrypt: async wrapper => {
+        decryptCalls++
+        return plaintexts.get(wrapper.content) ?? '{}'
+      },
+      personalCopyObfuscate
+    })
+    const inner = personalCopyRumor({ kind: eventKinds.CUSTOM_APP_DATA, tags: [['d', 'note']], content: 'custom' })
+    const wrapper = await personalCopyWrapper({
+      id: hexId(91004),
+      owner,
+      inner,
+      context: 'app:ctx',
+      content: 'cipher-dup-appref'
+    })
+    rememberPersonalCopy(plaintexts, wrapper, inner)
+
+    assertAddOk(await db.add(wrapper, { appId: APP1 }), { code: 'stored', stored: true })
+    const decryptAfterFirst = decryptCalls
+
+    // Same appId short-circuits (or skips decrypt when not app-trackable).
+    assertAddOk(await db.add(wrapper, { appId: APP1 }), { code: 'duplicate', stored: false, published: false })
+    assert.equal(decryptCalls, decryptAfterFirst)
+
+    // For a kind-1006 wrapper (kind 1006 itself is not app-trackable), verify
+    // an invalid appId is rejected before decrypt or duplicate read.
+    assertAddNotOk(await db.add(wrapper, { appId: 'invalid-app' }), { code: 'invalid_app' })
+    assert.equal(decryptCalls, decryptAfterFirst)
+  })
+
+  it('does not short-circuit kind-1006 deletion wrappers before normalization', async () => {
+    const owner = hexId(91005)
+    const plaintexts = new Map()
+    let decryptCalls = 0
+    const db = getNostrDb(owner, {
+      personalCopyDecrypt: async wrapper => {
+        decryptCalls++
+        return plaintexts.get(wrapper.content) ?? '{}'
+      },
+      personalCopyObfuscate
+    })
+    const inner = signedPersonalCopyInner(7, { kind: eventKinds.DELETION, tags: [['e', hexId(91009)]] })
+    const wrapper = await personalCopyWrapper({
+      id: hexId(91006),
+      owner,
+      inner,
+      context: 'dm:self',
+      provenance: PERSONAL_COPY_PROVENANCE.SIGNED_EVENT,
+      content: 'cipher-dup-deletion'
+    })
+    rememberPersonalCopy(plaintexts, wrapper, inner)
+
+    await db.add(wrapper)
+    const decryptAfterFirst = decryptCalls
+    assert.ok(decryptAfterFirst > 0)
+
+    await db.add(wrapper)
+    assert.ok(decryptCalls > decryptAfterFirst)
+  })
 })
 
 function assertAddOk (result, { code, stored, published } = {}) {

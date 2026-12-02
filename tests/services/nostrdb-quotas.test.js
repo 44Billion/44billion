@@ -1329,10 +1329,16 @@ it('local personal-copy ingest avoids decryption and repeated obfuscation with r
   assert.ok(await row(a.raw, result.event))
   assert.equal((await getNostrDbQuotaUsage()).privateBytes, byteSize(result.event))
 
-  // The preparation is consumed: even the very same object must be inspected
-  // on a later ordinary add. A serialized app option cannot bypass validation.
+  // Re-adding an already-stored verified wrapper short-circuits before decrypt
+  // or obfuscation, and once absent from the store the consumed local
+  // preparation plus untrusted options must still trigger full inspection.
   const before = fixture.calls.obfuscate
   assert.equal((await a.db.add(result.event, { alreadyValidated: true, personalCopy: { inner: original } })).code, 'duplicate')
+  assert.equal(fixture.calls.decrypt, 0)
+  assert.equal(fixture.calls.obfuscate, before)
+
+  await request(a.raw.transaction('events', 'readwrite').objectStore('events').delete(eventIdIndexKey(result.event.id)))
+  assert.equal((await a.db.add(result.event, { alreadyValidated: true, personalCopy: { inner: original } })).code, 'stored')
   assert.equal(fixture.calls.decrypt, 1)
   assert.equal(fixture.calls.obfuscate - before, tagCount + 2)
 })

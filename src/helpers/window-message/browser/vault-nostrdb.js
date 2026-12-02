@@ -239,11 +239,16 @@ export async function runTrustedVaultNostrDbMethod ({
     const safeOptions = { ...normalizedOptions }
     delete safeOptions.scheduling
     delete safeOptions.recovery
+    delete safeOptions.schedulerClass
+    const mergeSource = normalizedOptions.mergeSource === 'sync' ? 'sync' : 'local'
+    const schedulerClass = mergeSource === 'sync' && normalizedOptions.schedulerClass === 'background'
+      ? 'background'
+      : classifyNostrDbWrite(method, [event, normalizedOptions])
     return db.add(event, {
       ...safeOptions,
       appId: undefined,
-      mergeSource: normalizedOptions.mergeSource === 'sync' ? 'sync' : 'local',
-      schedulerClass: classifyNostrDbWrite(method, [event, normalizedOptions]),
+      mergeSource,
+      schedulerClass,
       signEvent
     })
   }

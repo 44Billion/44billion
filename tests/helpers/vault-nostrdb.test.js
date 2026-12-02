@@ -338,4 +338,56 @@ describe('trusted vault nostrdb bridge helpers', () => {
     assert.equal(returned, true)
     assert.equal(subscriptions.get('sub-1').cancelled, true)
   })
+
+  it('honors schedulerClass background only for sync adds and ignores untrusted classes', async () => {
+    const ownerPubkey = 'a'.repeat(64)
+    const calls = []
+    const dmEvent = { id: '1'.repeat(64), kind: 1006, tags: [['k', '9']] }
+    const noteEvent = { id: '2'.repeat(64), kind: 1, tags: [] }
+    const getNostrDb = () => ({
+      async add (event, options) {
+        calls.push({ event, options })
+        return { ok: true }
+      }
+    })
+
+    await runTrustedVaultNostrDbMethod({
+      vaultPort: 'vault-port',
+      ownerPubkey,
+      getNostrDb,
+      method: 'add',
+      params: [dmEvent, { mergeSource: 'sync', schedulerClass: 'background' }]
+    })
+    await runTrustedVaultNostrDbMethod({
+      vaultPort: 'vault-port',
+      ownerPubkey,
+      getNostrDb,
+      method: 'add',
+      params: [dmEvent, { mergeSource: 'sync' }]
+    })
+    await runTrustedVaultNostrDbMethod({
+      vaultPort: 'vault-port',
+      ownerPubkey,
+      getNostrDb,
+      method: 'add',
+      params: [dmEvent, { mergeSource: 'local', schedulerClass: 'background' }]
+    })
+    await runTrustedVaultNostrDbMethod({
+      vaultPort: 'vault-port',
+      ownerPubkey,
+      getNostrDb,
+      method: 'add',
+      params: [noteEvent, { mergeSource: 'sync', schedulerClass: 'foreground' }]
+    })
+
+    assert.deepEqual(calls.map(call => ({
+      mergeSource: call.options.mergeSource,
+      schedulerClass: call.options.schedulerClass
+    })), [
+      { mergeSource: 'sync', schedulerClass: 'background' },
+      { mergeSource: 'sync', schedulerClass: 'foreground' },
+      { mergeSource: 'local', schedulerClass: 'foreground' },
+      { mergeSource: 'sync', schedulerClass: 'normal' }
+    ])
+  })
 })

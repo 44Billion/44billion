@@ -584,7 +584,16 @@ guards, never app scopes or shared callback mutation. No storage schema changes.
   `scheduling`, `schedulerClass` or priority fields from app options. The
   internal `recovery: true` hint may lower a structurally valid recovery archive
   or paged recovery read to `background`; it is structurally validated, removed
-  before reaching NostrDB and never raises priority.
+  before reaching NostrDB and never raises priority. Trusted vault `method ===
+  'add'` calls with `mergeSource === 'sync'` may likewise lower `schedulerClass`
+  to `'background'` (used for bulk sync replies), never raising priority.
+- `NostrDb.add()` performs a readonly duplicate-ID check on
+  `[EVENTS_STORE, NOSTRDB_QUOTA_STORE]` right after `isVerifiedEvent(event)` and
+  `normalizeOptionalAppRef(appId)` for verified owner-authored kind `1006`
+  wrappers (excluding local personal copies, expired wrappers, and inner kinds
+  `34601` / `5`), returning `duplicate` before vault decryption or obfuscation
+  when the wrapper is already stored with matching app references and ready
+  quota state.
 - Schedule planner and cursor transactions independently around their live IDB
   work. Do not hold a readonly slot across personal-copy decrypt, chunk hydration,
   result projection or app callbacks. At most one scheduled readonly transaction

@@ -467,13 +467,39 @@ export class NostrDb {
     if (!isVerifiedEvent(event)) {
       return this.reportAddResult('add', event, addResult('invalid'))
     }
+    const appRef = normalizeOptionalAppRef(appId)
+    if (appRef === false) return this.reportAddResult('add', event, addResult('invalid_app'))
+
     const localPersonalCopy = consumeLocalPersonalCopy(event, this.ownerPubkey)
+    const claimedPersonalKind = isPersonalCopyEvent(event) ? personalCopyEncryptionKind(event) : null
+    // Exact duplicate kind-1006 wrappers already stored in EVENTS_STORE are
+    // cryptographically verified above and need neither vault decryption nor
+    // obfuscation when no new app reference must be attached.
+    if (
+      isPersonalCopyEvent(event) &&
+      event.pubkey === this.ownerPubkey &&
+      !localPersonalCopy &&
+      claimedPersonalKind !== 34601 &&
+      claimedPersonalKind !== eventKinds.DELETION &&
+      !isExpiredForIngest(event, currentUnixTime())
+    ) {
+      try {
+        this.assertAccess()
+        const db = await openNostrDb(this.ownerPubkey)
+        if (db) {
+          const duplicate = await this.hasUnchangedDuplicateEvent(db, event, { appRef, onTiming })
+          if (duplicate) return this.reportAddResult('add', event, addResult('duplicate'))
+        }
+      } catch (error) {
+        if (isNostrDbAccessError(error)) throw error
+        return this.reportAddResult('add', event, addResult('error'), { error })
+      }
+    }
     let chunkData = null
     let normalized
 
     try {
-      const claimedPersonalChunk = isPersonalCopyEvent(event) &&
-        personalCopyEncryptionKind(event) === 34601
+      const claimedPersonalChunk = claimedPersonalKind === 34601
       if (claimedPersonalChunk) {
         if (!isValidEventShape(event) || !isValidEvent(event)) throw new Error('Invalid personal-copy wrapper')
         const inner = localPersonalCopy?.inner ?? await extractPersonalCopyChunkForAdd(event, {
@@ -519,9 +545,6 @@ export class NostrDb {
     if (event !== inputEvent && !isVerifiedEvent(event)) {
       return this.reportAddResult('add', event, addResult('invalid'))
     }
-
-    const appRef = normalizeOptionalAppRef(appId)
-    if (appRef === false) return this.reportAddResult('add', event, addResult('invalid_app'))
 
     // Hearsay deletion envelopes are never authoritative: accepting one could
     // delete an owner's copies based on a third-party rumor. Report a normal
@@ -975,6 +998,26 @@ export class NostrDb {
 
   // Durable write path used internally by add() and compaction; it updates
   // IndexedDB/tombstones but does not publish events by itself.
+  async hasUnchangedDuplicateEvent (db, event, { appRef = null, onTiming } = {}) {
+    const startedAt = performance.now()
+    const connection = captureNostrDbConnection(this.ownerPubkey)
+    if (!connection || await connection.resolve() !== db) throw Object.assign(new Error('NOSTRDB_RESET'), { code: 'NOSTRDB_RESET' })
+    const tx = db.transaction([EVENTS_STORE, NOSTRDB_QUOTA_STORE], 'readonly')
+    const done = txDone(tx)
+    const [existing, usage] = await Promise.all([
+      run('get', [eventIdIndexKey(event.id)], EVENTS_STORE, null, { db, tx }).then(value => value.result),
+      run('get', [NOSTRDB_QUOTA_USAGE_KEY], NOSTRDB_QUOTA_STORE, null, { db, tx }).then(value => value.result),
+      done
+    ])
+    this.assertAccess()
+    if (!connection?.isCurrent()) throw Object.assign(new Error('NOSTRDB_RESET'), { code: 'NOSTRDB_RESET' })
+    if (usage?.phase === 'ready' && existing && (!appRef || !isAppTrackableKind(existing.event.kind) || hasAppRef(existing.ap, appRef))) {
+      reportStorageTiming(onTiming, { stage: 'duplicate-read', count: 1, elapsedMs: performance.now() - startedAt })
+      return true
+    }
+    return false
+  }
+
   async addEvent (event, {
     appId,
     onTiming,
@@ -1059,20 +1102,7 @@ export class NostrDb {
     // admission. Misses and app-reference changes are rechecked under the lock.
     if (!personalCopy && event.kind !== 34601 && event.kind !== 5 && !forceCoordinateReplace && consumeDeletionRequestIds.length === 0) {
       try {
-        const startedAt = performance.now()
-        const connection = captureNostrDbConnection(this.ownerPubkey)
-        if (!connection || await connection.resolve() !== db) throw Object.assign(new Error('NOSTRDB_RESET'), { code: 'NOSTRDB_RESET' })
-        const tx = db.transaction([EVENTS_STORE, NOSTRDB_QUOTA_STORE], 'readonly')
-        const done = txDone(tx)
-        const [existing, usage] = await Promise.all([
-          run('get', [eventIdIndexKey(event.id)], EVENTS_STORE, null, { db, tx }).then(value => value.result),
-          run('get', [NOSTRDB_QUOTA_USAGE_KEY], NOSTRDB_QUOTA_STORE, null, { db, tx }).then(value => value.result),
-          done
-        ])
-        this.assertAccess()
-        if (!connection?.isCurrent()) throw Object.assign(new Error('NOSTRDB_RESET'), { code: 'NOSTRDB_RESET' })
-        if (usage?.phase === 'ready' && existing && (!appRef || !isAppTrackableKind(existing.event.kind) || hasAppRef(existing.ap, appRef))) {
-          reportStorageTiming(onTiming, { stage: 'duplicate-read', count: 1, elapsedMs: performance.now() - startedAt })
+        if (await this.hasUnchangedDuplicateEvent(db, event, { appRef, onTiming })) {
           return addResult('duplicate')
         }
       } catch (error) {
