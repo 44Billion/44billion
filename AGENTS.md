@@ -45,6 +45,11 @@ the framework's component conventions: `f('tag', ...)` declarations, signal prop
   `NIP07_BATCH / obfuscateMany` protocol. Bound it to 64 operations and 256 KiB,
   deduplicate exact operations in the vault, preserve output order and log only
   counts/timing. Apps cannot send the batch code through the NIP-07 bridge.
+  `app-bridge.js` also transparently coalesces concurrent root `obfuscate`
+  calls from the same account/app over a short window into `NIP07_BATCH /
+  obfuscateMany` (preserving the single-call path for isolated calls and
+  falling back on `UNSUPPORTED_METHOD`), while retaining kind-1006 priority in
+  `vault-request-queue.js`.
   Recovery archives inherit the original request priority/classification, carry
   an internal `recovery` scheduling hint and share a global two-job vault cap.
 - Stored permissions match app, name, kind and permission scope exactly; `-1`

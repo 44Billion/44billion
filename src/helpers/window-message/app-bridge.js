@@ -44,6 +44,7 @@ import { createRelayBridgeEndpoint } from '#services/relay-pool/bridge-endpoint.
 import { isRelayPoolEnabled, relayRegistry, unifiedRelayPool } from '#services/relay-pool/launcher.js'
 import { getEffectiveLocale, subscribeLocaleChanged } from '#i18n/index.js'
 import { askNip07 } from './browser/nip07.js'
+import { createObfuscateCoalescer, isEligibleObfuscateRequest } from './browser/obfuscate-coalescer.js'
 import { createAppRelayAuthProvider } from './app-relay-auth.js'
 import {
   readJson as readPersonaJson,
@@ -611,6 +612,7 @@ function createAppPageMessageListener ({
 
   return function (appPagePort, documentSignal = signal) {
     const record = { instanceKey: appKey, appId, wsKey, instanceUserPk: state.userPk }
+    const obfuscateCoalescer = createObfuscateCoalescer({ askVault })
     const eventStoreBridge = createAppEventStoreBridge({
       ownerPubkey: userPkB16,
       appId,
@@ -648,9 +650,13 @@ function createAppPageMessageListener ({
       port: appPagePort, signal: documentSignal, ownerPubkey: userPkB16,
       readKeys: () => readAppPersonaPublicKeys(record)
     })
-    documentSignal.addEventListener('abort', eventStoreBridge.dispose, { once: true })
+    const disposeDocumentResources = () => {
+      obfuscateCoalescer.dispose()
+      eventStoreBridge.dispose()
+    }
+    documentSignal.addEventListener('abort', disposeDocumentResources, { once: true })
     appPagePort.addEventListener('message', event => {
-      if (event.data.code === 'INSTANCE_DOCUMENT_UNLOADED') eventStoreBridge.dispose()
+      if (event.data.code === 'INSTANCE_DOCUMENT_UNLOADED') disposeDocumentResources()
     }, { signal: documentSignal })
     const metadata = connectInstanceMetadataPort(instanceMetadata, {
       record: {
@@ -779,7 +785,7 @@ function createAppPageMessageListener ({
           const accountFlags = readSignerAccountFlags(targetUserPkB62, { defaultUserPk })
           let msg
           try {
-            msg = await askNip07((message, options) => askVault(withRequestDiagnostics(message, { reqId: e.data.reqId }), options), targetUserPkB16, { ns, withSharedKey, method, params }, {
+            const singleRequest = () => askNip07((message, options) => askVault(withRequestDiagnostics(message, { reqId: e.data.reqId }), options), targetUserPkB16, { ns, withSharedKey, method, params }, {
               ...accountFlags,
               onSignerRequestAttention: kind => notifySignerRequestAttention({ kind, userPk: targetUserPkB62 }),
               requestPermission,
@@ -789,6 +795,18 @@ function createAppPageMessageListener ({
                 ...(hasScopedUserPk ? { accountUserPk: scopedUserPkHex } : {})
               }
             })
+            if (isEligibleObfuscateRequest({ ns, withSharedKey, method, params })) {
+              msg = await obfuscateCoalescer.enqueue({
+                pubkey: targetUserPkB16,
+                app: appMetadata,
+                params,
+                accountFlags,
+                onSignerRequestAttention: kind => notifySignerRequestAttention({ kind, userPk: targetUserPkB62 }),
+                singleFallback: singleRequest
+              })
+            } else {
+              msg = await singleRequest()
+            }
           } catch (err) {
             msg = { error: err }
           }

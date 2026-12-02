@@ -10,6 +10,14 @@ export function isPriorityEventKind (value) {
 
 export function classifyVaultRequest (message) {
   const { method, params = [] } = message?.payload ?? {}
+  if (message?.code === 'NIP07_BATCH' && method === 'obfuscateMany') {
+    const ops = Array.isArray(message?.payload?.operations) ? message.payload.operations : []
+    const priority = ops.some(op => {
+      const k = kindNumber(Array.isArray(op) ? op[1] : null)
+      return priorityKinds.has(k) || k === 1006
+    })
+    return { priority, chunk: false, archive: false }
+  }
   if (message?.code !== 'NIP07') return { priority: false, chunk: false, archive: false }
   const name = normalizeMethodName(method)
   const args = Array.isArray(params) ? params : []
