@@ -603,7 +603,9 @@ guards, never app scopes or shared callback mutation. No storage schema changes.
   work. Do not hold a readonly slot across personal-copy decrypt, chunk hydration,
   result projection or app callbacks. At most one scheduled readonly transaction
   may touch a given owner/store; a waiting foreground write runs before the next
-  background read.
+  background read. Direct-plan lookups (`ids`, coordinates, and replaceable
+  author/kind batches) pipeline up to 64 `get()` requests per readonly
+  transaction rather than opening one sequential transaction per key.
 - Mark validated recovery reads with the launcher-only
   `NOSTRDB_RECOVERY_READ` symbol only after `isRecoveryReadQuery()` succeeds.
   Never trust an app-supplied planning marker. Recovery planning queues one

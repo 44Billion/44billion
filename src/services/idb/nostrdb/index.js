@@ -255,6 +255,7 @@ const HEARSAY_PRUNE_GRACE_MS = 10 * 60 * 1000
 const HEARSAY_PRUNE_INTERVAL_MS = 10 * 60 * 1000
 const HEARSAY_PRUNE_BATCH_SIZE = 100
 const EXPIRATION_PURGE_BATCH_SIZE = 25
+const DIRECT_READ_CHUNK_SIZE = 64
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
 const dbCache = new Map()
@@ -3339,11 +3340,11 @@ async function queryParsedFilterRecords (db, filter, { countOnly, ignoreLimit, m
   }
 
   if (plan.type === 'direct') {
-    for (const cursor of plan.cursors) {
-      const stored = await run('get', [cursor.key], EVENTS_STORE, cursor.indexName, { db, tx })
-        .then(v => v.result)
-      if (emit(stored) && countOnly && count >= limit) break
-    }
+    await readDirectRecords(db, plan.cursors, {
+      tx,
+      scheduleRead,
+      onRecord: stored => !(emit(stored) && countOnly && count >= limit)
+    })
   } else {
     for (const cursor of plan.cursors) {
       let matchedInCursor = 0
@@ -3533,12 +3534,10 @@ async function scanParsedFilterEvents (db, filter, { now, limit, countOnly, onEv
   }
 
   if (plan.type === 'direct') {
-    for (const cursor of plan.cursors) {
-      const stored = await run('get', [cursor.key], EVENTS_STORE, cursor.indexName, { db })
-        .then(v => v.result)
-      if (emit(stored) === false) return false
-    }
-    return true
+    return await readDirectRecords(db, plan.cursors, {
+      scheduleRead,
+      onRecord: stored => emit(stored) !== false
+    })
   }
 
   for (const cursor of plan.cursors) {
@@ -3558,6 +3557,48 @@ async function scanParsedFilterEvents (db, filter, { now, limit, countOnly, onEv
     if (stopped) return false
   }
 
+  return true
+}
+
+async function readDirectRecords (db, cursors, {
+  tx,
+  scheduleRead,
+  chunkSize = DIRECT_READ_CHUNK_SIZE,
+  onRecord
+} = {}) {
+  if (!cursors.length) return true
+
+  const readChunk = async (chunk, readTx) => {
+    const activeTx = readTx ?? db.transaction([EVENTS_STORE], 'readonly')
+    const store = activeTx.objectStore(EVENTS_STORE)
+    const indexes = new Map()
+    const targetFor = indexName => {
+      if (!indexName) return store
+      let index = indexes.get(indexName)
+      if (!index) {
+        index = store.index(indexName)
+        indexes.set(indexName, index)
+      }
+      return index
+    }
+    return Promise.all(
+      chunk.map(cursor => run('get', [cursor.key], EVENTS_STORE, cursor.indexName, {
+        db,
+        tx: activeTx,
+        storeOrIndex: targetFor(cursor.indexName)
+      }).then(v => v.result))
+    )
+  }
+
+  for (let offset = 0; offset < cursors.length; offset += chunkSize) {
+    const chunk = cursors.slice(offset, offset + chunkSize)
+    const records = !tx && scheduleRead
+      ? await scheduleRead(() => readChunk(chunk))
+      : await readChunk(chunk, tx)
+    for (const stored of records) {
+      if (onRecord(stored) === false) return false
+    }
+  }
   return true
 }
 
@@ -3962,12 +4003,13 @@ async function collectAsyncSearchCandidates (db, plan, filter, direction, { coun
   }
 
   if (plan.type === 'direct') {
-    for (const cursor of plan.cursors) {
-      if (rawCandidates.length >= SEARCH_MAX_CANDIDATES) break
-      const stored = await run('get', [cursor.key], EVENTS_STORE, cursor.indexName, { db })
-        .then(v => v.result)
-      collect(stored)
-    }
+    await readDirectRecords(db, plan.cursors, {
+      onRecord: stored => {
+        if (rawCandidates.length >= SEARCH_MAX_CANDIDATES) return false
+        collect(stored)
+        return rawCandidates.length < SEARCH_MAX_CANDIDATES
+      }
+    })
   } else {
     for (const cursor of plan.cursors) {
       await scanCursor(db, EVENTS_STORE, cursor.indexName, cursor.range, {
@@ -4029,15 +4071,15 @@ async function collectSearchCandidates (db, plan, filter, direction, { countOnly
     const candidates = []
     let scanned = 0
 
-    for (const cursor of plan.cursors) {
-      if (scanned >= SEARCH_MAX_CANDIDATES) break
-
-      const stored = await run('get', [cursor.key], EVENTS_STORE, cursor.indexName, { db })
-        .then(v => v.result)
-      scanned++
-      const candidate = toCandidate(stored)
-      if (candidate) candidates.push(candidate)
-    }
+    await readDirectRecords(db, plan.cursors.slice(0, SEARCH_MAX_CANDIDATES), {
+      onRecord: stored => {
+        if (scanned >= SEARCH_MAX_CANDIDATES) return false
+        scanned++
+        const candidate = toCandidate(stored)
+        if (candidate) candidates.push(candidate)
+        return scanned < SEARCH_MAX_CANDIDATES
+      }
+    })
 
     return matchSearchCandidates(candidates, filter)
   }

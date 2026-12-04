@@ -1491,6 +1491,37 @@ describe('nostrdb', () => {
     assert.deepEqual((await queryResults(db, { ids: [old.id, newer.id], limit: 1 })).map(e => e.id), [newer.id])
   })
 
+  it('pipelines direct lookups in a single readonly transaction per 64-key chunk', async () => {
+    const owner = `${OWNER}18p`
+    const db = getNostrDb(owner)
+    const authors = []
+    const ids = []
+    for (let i = 0; i < 10; i++) {
+      const pubkey = (i + 1).toString(16).padStart(64, 'a')
+      const id = (i + 1).toString(16).padStart(64, 'b')
+      authors.push(pubkey)
+      ids.push(id)
+      assertAddOk(await db.add(event({ id, pubkey, kind: 0, created_at: 100 + i, content: JSON.stringify({ name: `u${i}` }) })))
+    }
+
+    const rawDb = await openNostrDb(owner)
+    let readonlyTxCount = 0
+    const origTransaction = rawDb.transaction.bind(rawDb)
+    rawDb.transaction = (stores, mode, ...args) => {
+      if (mode === 'readonly' && Array.isArray(stores) && stores.includes('events')) readonlyTxCount++
+      return origTransaction(stores, mode, ...args)
+    }
+
+    const byAuthor = await queryResults(db, { kinds: [0], authors, limit: 200 })
+    assert.equal(byAuthor.length, 10)
+    assert.equal(readonlyTxCount, 1)
+
+    readonlyTxCount = 0
+    const byIds = await queryResults(db, { ids, limit: 200 })
+    assert.equal(byIds.length, 10)
+    assert.equal(readonlyTxCount, 1)
+  })
+
   it('sorts multi-cursor query results before applying limit', async () => {
     const db = getNostrDb(`${OWNER}19`)
     const old = event({ id: '1'.repeat(64), created_at: 10, tags: [['e', 'a']] })
