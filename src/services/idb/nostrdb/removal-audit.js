@@ -71,28 +71,38 @@ async function readState (db, tx) {
   }
 }
 
-async function removeAuditRecords (db, tx, state, records) {
-  for (const record of records) {
-    await run('delete', [record.id], NOSTRDB_REMOVAL_AUDIT_STORE, null, { db, tx })
-    state.count = Math.max(0, state.count - 1)
-    state.bytes = Math.max(0, state.bytes - (Number(record.byteSize) || recordBytes(record)))
-  }
+function overAuditLimit (state) {
+  return state.count > NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES || state.bytes > NOSTRDB_REMOVAL_AUDIT_MAX_BYTES
 }
 
-async function recordsByAt (db, tx, range = null) {
-  const keys = await run(
-    'getAllKeys',
-    [range],
-    NOSTRDB_REMOVAL_AUDIT_STORE,
-    NOSTRDB_REMOVAL_AUDIT_BY_AT,
-    { db, tx }
-  ).then(value => value.result)
-  const records = []
-  for (const key of keys) {
-    const record = await run('get', [key], NOSTRDB_REMOVAL_AUDIT_STORE, null, { db, tx }).then(value => value.result)
-    if (record) records.push(record)
-  }
-  return records
+function pruneAuditByAt (tx, state, { range = null, shouldDelete = () => true } = {}) {
+  const store = tx.objectStore(NOSTRDB_REMOVAL_AUDIT_STORE)
+  const index = store.index(NOSTRDB_REMOVAL_AUDIT_BY_AT)
+  return new Promise((resolve, reject) => {
+    const req = index.openCursor(range)
+    req.onerror = () => reject(req.error)
+    req.onsuccess = () => {
+      try {
+        const cursor = req.result
+        if (!cursor || !shouldDelete()) { resolve(); return }
+        const record = cursor.value
+        const delReq = store.delete(cursor.primaryKey)
+        delReq.onerror = () => reject(delReq.error)
+        delReq.onsuccess = () => {
+          try {
+            state.count = Math.max(0, state.count - 1)
+            state.bytes = Math.max(0, state.bytes - (Number(record.byteSize) || recordBytes(record)))
+            if (!shouldDelete()) { resolve(); return }
+            cursor.continue()
+          } catch (error) {
+            reject(error)
+          }
+        }
+      } catch (error) {
+        reject(error)
+      }
+    }
+  })
 }
 
 // Runs inside the transaction that deleted the event. Any storage error must
@@ -112,15 +122,12 @@ export async function recordRemovalAudit ({
 
   const state = await readState(db, tx)
   if (now - state.lastPrunedAt >= DAY_MS) {
-    const expired = await recordsByAt(
-      db,
-      tx,
-      globalThis.IDBKeyRange.upperBound([
+    await pruneAuditByAt(tx, state, {
+      range: globalThis.IDBKeyRange.upperBound([
         now - NOSTRDB_REMOVAL_AUDIT_TTL_MS,
         Number.MAX_SAFE_INTEGER
       ])
-    )
-    await removeAuditRecords(db, tx, state, expired)
+    })
     state.lastPrunedAt = now
   }
 
@@ -153,15 +160,8 @@ export async function recordRemovalAudit ({
   state.count += records.length
   state.bytes += addedBytes
 
-  if (state.count > NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES || state.bytes > NOSTRDB_REMOVAL_AUDIT_MAX_BYTES) {
-    const all = await recordsByAt(db, tx)
-    let cursor = 0
-    while (
-      cursor < all.length &&
-      (state.count > NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES || state.bytes > NOSTRDB_REMOVAL_AUDIT_MAX_BYTES)
-    ) {
-      await removeAuditRecords(db, tx, state, [all[cursor++]])
-    }
+  if (overAuditLimit(state)) {
+    await pruneAuditByAt(tx, state, { shouldDelete: () => overAuditLimit(state) })
   }
 
   await run('put', [{ ...state, key: NOSTRDB_REMOVAL_AUDIT_STATE_KEY }], NOSTRDB_REMOVAL_AUDIT_STATE_STORE, null, { db, tx })

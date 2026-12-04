@@ -796,6 +796,157 @@ it('enforces the per-owner removal-audit ring and TTL atomically', async () => {
   assert.equal(audits[0].source, 'expiration')
 })
 
+it('trims a full removal-audit ring with a bounded cursor without scanning all entries', async () => {
+  const a = await owner()
+  const auditStores = [NOSTRDB_REMOVAL_AUDIT_STORE, NOSTRDB_REMOVAL_AUDIT_STATE_STORE]
+
+  const fillTx = a.raw.transaction(auditStores, 'readwrite')
+  const fillDone = new Promise((resolve, reject) => {
+    fillTx.oncomplete = resolve
+    fillTx.onabort = () => reject(fillTx.error)
+  })
+  for (let index = 0; index < NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES; index++) {
+    await recordRemovalAudit({
+      db: a.raw,
+      tx: fillTx,
+      stored: { event: { id: hexId(index + 1) } },
+      source: 'expiration',
+      now: 1000 + index
+    })
+  }
+  await fillDone
+
+  const instrumentTx = tx => {
+    const counts = {
+      get: 0,
+      getAll: 0,
+      getAllKeys: 0,
+      delete: 0,
+      openCursor: 0,
+      cursorContinue: 0
+    }
+    const origObjectStore = tx.objectStore.bind(tx)
+    tx.objectStore = name => {
+      const store = origObjectStore(name)
+      if (name !== NOSTRDB_REMOVAL_AUDIT_STORE || store.__instrumented) return store
+      store.__instrumented = true
+      const wrapMethod = (target, method, counter) => {
+        const orig = target[method].bind(target)
+        target[method] = (...args) => {
+          counts[counter]++
+          return orig(...args)
+        }
+      }
+      wrapMethod(store, 'get', 'get')
+      wrapMethod(store, 'getAll', 'getAll')
+      wrapMethod(store, 'getAllKeys', 'getAllKeys')
+      wrapMethod(store, 'delete', 'delete')
+      const origIndex = store.index.bind(store)
+      store.index = indexName => {
+        const index = origIndex(indexName)
+        if (index.__instrumented) return index
+        index.__instrumented = true
+        wrapMethod(index, 'get', 'get')
+        wrapMethod(index, 'getAll', 'getAll')
+        wrapMethod(index, 'getAllKeys', 'getAllKeys')
+        const origOpenCursor = index.openCursor.bind(index)
+        index.openCursor = (...args) => {
+          counts.openCursor++
+          const req = origOpenCursor(...args)
+          const wrapCursor = () => {
+            const cursor = req.result
+            if (cursor && !cursor.__countedContinue) {
+              cursor.__countedContinue = true
+              const origContinue = cursor.continue.bind(cursor)
+              cursor.continue = (...cArgs) => {
+                counts.cursorContinue++
+                return origContinue(...cArgs)
+              }
+            }
+          }
+          let handler = null
+          Object.defineProperty(req, 'onsuccess', {
+            configurable: true,
+            get: () => handler,
+            set: fn => {
+              handler = event => {
+                wrapCursor()
+                return fn?.(event)
+              }
+            }
+          })
+          return req
+        }
+        return index
+      }
+      return store
+    }
+    return counts
+  }
+
+  // Single eviction at full capacity: 1 openCursor, 1 delete, 0 continue, 0 get/getAllKeys.
+  const singleTx = a.raw.transaction(auditStores, 'readwrite')
+  const singleCounts = instrumentTx(singleTx)
+  const singleDone = new Promise((resolve, reject) => {
+    singleTx.oncomplete = resolve
+    singleTx.onabort = () => reject(singleTx.error)
+  })
+  await recordRemovalAudit({
+    db: a.raw,
+    tx: singleTx,
+    stored: { event: { id: hexId(NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES + 1) } },
+    source: 'expiration',
+    now: 1000 + NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES
+  })
+  await singleDone
+
+  assert.equal(singleCounts.get, 0)
+  assert.equal(singleCounts.getAll, 0)
+  assert.equal(singleCounts.getAllKeys, 0)
+  assert.equal(singleCounts.openCursor, 1)
+  assert.equal(singleCounts.delete, 1)
+  assert.equal(singleCounts.cursorContinue, 0)
+
+  // Multi-target eviction (3 targets): 1 openCursor, 3 deletes, 2 continues, 0 get/getAllKeys.
+  const batchTx = a.raw.transaction(auditStores, 'readwrite')
+  const batchCounts = instrumentTx(batchTx)
+  const batchDone = new Promise((resolve, reject) => {
+    batchTx.oncomplete = resolve
+    batchTx.onabort = () => reject(batchTx.error)
+  })
+  await recordRemovalAudit({
+    db: a.raw,
+    tx: batchTx,
+    stored: { event: { id: hexId(NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES + 2) } },
+    source: 'app-remove',
+    targets: [
+      ['e', hexId(NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES + 2)],
+      ['e', hexId(NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES + 3)],
+      ['e', hexId(NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES + 4)]
+    ],
+    now: 1001 + NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES
+  })
+  await batchDone
+
+  assert.equal(batchCounts.get, 0)
+  assert.equal(batchCounts.getAll, 0)
+  assert.equal(batchCounts.getAllKeys, 0)
+  assert.equal(batchCounts.openCursor, 1)
+  assert.equal(batchCounts.delete, 3)
+  assert.equal(batchCounts.cursorContinue, 2)
+
+  const audits = await removalAudit(a.raw)
+  const state = await request(
+    a.raw.transaction(NOSTRDB_REMOVAL_AUDIT_STATE_STORE)
+      .objectStore(NOSTRDB_REMOVAL_AUDIT_STATE_STORE)
+      .get('state')
+  )
+  assert.equal(audits.length, NOSTRDB_REMOVAL_AUDIT_MAX_ENTRIES)
+  assert.equal(audits[0].at, 1004)
+  assert.equal(state.count, audits.length)
+  assert.equal(state.bytes, audits.reduce((sum, record) => sum + record.byteSize, 0))
+})
+
 it('validates all local targets before deleting or checking access', async () => {
   const a = await owner()
   const event = signed()

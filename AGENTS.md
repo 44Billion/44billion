@@ -536,6 +536,11 @@ publish the same archive manually. No local dependency references are committed.
 - Ready counters use readonly `quota` reads. Periodic eviction is limited to
   100 examinations/25 deletions per lock round; ordinary admission performs no
   eviction or global sums. Revalidate LRU timestamps/eligibility in the deletion transaction and reselect changed candidates.
+- Removal-audit ring trimming and daily TTL pruning stream `removalAudit`'s
+  `byAt` index with a bounded cursor and stop as soon as count and byte limits
+  are satisfied, never scanning or reloading the full ring per deletion.
+  `purgeExpired` deletes at most 25 expired events per maintenance transaction,
+  yielding between batches.
 - Event mutations atomically maintain existing per-owner counters without taking
   the global quota lock. Background review publishes the versioned advisory
   `44billion:nostrdb-quota-state:v1` summary under that lock, which still coordinates

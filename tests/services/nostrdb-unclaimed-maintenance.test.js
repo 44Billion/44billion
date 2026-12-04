@@ -151,7 +151,7 @@ it('declares quota and maintenance atomically for an unclaimed cleanup page', as
   ), true)
 })
 
-it('purges expired events in transactions of at most 100 rows', async t => {
+it('purges expired events in transactions of at most 25 rows', async t => {
   const { db, raw, rows } = await fixture(205)
   for (const row of rows) {
     row.event.tags = [['expiration', '100']]
@@ -167,7 +167,7 @@ it('purges expired events in transactions of at most 100 rows', async t => {
   })
 
   assert.equal(await db.purgeExpired({ now: 101 }), 205)
-  assert.equal(writeTransactions, 3)
+  assert.equal(writeTransactions, 9)
   assert.equal(await countRows(raw), 0)
 })
 
